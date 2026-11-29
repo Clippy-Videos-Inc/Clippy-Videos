@@ -9,11 +9,25 @@ import json
 import functools
 import secrets
 import requests
-import bcrypt
 from datetime import datetime
 from flask import Flask, render_template, request, redirect, url_for, session, jsonify, flash
 from werkzeug.utils import secure_filename
 from flask import current_app
+
+# Lógica compartilhada com o app.py -- CATEGORIAS, segredos em arquivo e
+# tudo relacionado a senha (hash, checagem) moraram duplicados nos dois
+# processos por muito tempo, e foi aí que vieram a maioria dos bugs
+# recentes (ex.: a secret_key do Flask ficou desatualizada só aqui).
+# Agora moram em clippy_shared.py -- uma única fonte de verdade.
+from clippy_shared import (
+    CATEGORIAS,
+    get_flask_secret_key,
+    get_go_shared_secret,
+    hash_password,
+    check_password,
+    verify_channel_password as _verify_channel_password_shared,
+    garantir_colunas_novas as _clippy_shared_garantir_colunas_novas,
+)
 
 # Configurações globais
 STATIC_SERVER_URL = "https://192.168.0.150:7071/"  # Servidor estático separado
@@ -24,26 +38,12 @@ FFMPEG_PATH = r'L:\ffmpeg\bin\ffmpeg.exe' if os.name == 'nt' else 'ffmpeg'
 SUBTITLES_FOLDER = os.path.join(UPLOAD_FOLDER, 'subtitles')
 BANNERS_FOLDER = os.path.join(UPLOAD_FOLDER, 'banners')
 
-# Mesma lista de categorias do app.py (precisa bater nos dois processos).
-CATEGORIAS = [
-    'Jogos', 'Música', 'Educação', 'Entretenimento', 'Esportes',
-    'Notícias', 'Tecnologia', 'Vlogs', 'Humor', 'Ciência', 'Outros',
-]
-
 # Serviço Go de notificações -- usado aqui pra avisar os inscritos quando
 # um canal publica um vídeo novo. Segue o mesmo segredo compartilhado que
-# o app.py gera em go_shared_secret.txt (arquivo na raiz do projeto).
+# o app.py usa (get_go_shared_secret vem de clippy_shared).
 GO_NOTIFICATIONS_INTERNAL_URL = os.environ.get(
     'GO_NOTIFICATIONS_INTERNAL_URL', 'http://127.0.0.1:7080/'
 )
-_GO_SHARED_SECRET_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'go_shared_secret.txt')
-
-def get_go_shared_secret():
-    if not os.path.exists(_GO_SHARED_SECRET_PATH):
-        with open(_GO_SHARED_SECRET_PATH, 'w', encoding='utf-8') as f:
-            f.write(secrets.token_hex(32))
-    with open(_GO_SHARED_SECRET_PATH, 'r', encoding='utf-8') as f:
-        return f.read().strip()
 
 def notificar_inscritos_novo_video(channel, video_title, video_id):
     """Avisa (best-effort) todos os inscritos de 'channel' que saiu vídeo
@@ -81,24 +81,11 @@ os.makedirs(BANNERS_FOLDER, exist_ok=True)
 # parece ter dado certo no site principal, mas o Studio continua agindo
 # como se ninguém tivesse logado -- sem nenhum erro visível).
 #
-# Antes isso era garantido porque os dois processos tinham a mesma
-# string fixa '...188m' escrita nos dois arquivos. Agora que o app.py
-# gera a secret_key num arquivo (flask_secret_key.txt, pra não ficar
-# mais fixa no código-fonte -- ver app.py), o studio.py tem que ler o
-# MESMO arquivo em vez de ter sua própria string -- segue exatamente o
-# mesmo padrão que o go_shared_secret.txt já usa aqui embaixo.
-_FLASK_SECRET_KEY_PATH = os.environ.get(
-    'CLIPPY_FLASK_SECRET_PATH',
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), 'flask_secret_key.txt'),
-)
-
-
-def get_flask_secret_key():
-    if not os.path.exists(_FLASK_SECRET_KEY_PATH):
-        with open(_FLASK_SECRET_KEY_PATH, 'w', encoding='utf-8') as f:
-            f.write(secrets.token_hex(32))
-    with open(_FLASK_SECRET_KEY_PATH, 'r', encoding='utf-8') as f:
-        return f.read().strip()
+# Isso já quebrou uma vez (secret_key fixa diferente nos dois arquivos,
+# antes) e quebrou de novo mais recentemente (um dos dois ficou com uma
+# cópia desatualizada do jeito novo). Agora get_flask_secret_key() vem
+# de clippy_shared.py -- UMA função, um arquivo flask_secret_key.txt,
+# nenhuma cópia local pra esquecer de atualizar.
 
 
 # Cria o app Flask independente
@@ -220,47 +207,17 @@ def save_video_entry(video_entry):
 
 # ---------- Senhas de canal: bcrypt (mesmo esquema do app.py) ----------
 # studio.py é um processo separado do app.py mas mexe na mesma tabela
-# channels do app.db compartilhado, então usa exatamente o mesmo formato
-# de hash (bcrypt) e o mesmo fallback/self-heal pra senha antiga em texto
-# puro -- senão um dos dois processos quebraria a leitura da senha do
-# outro.
+# channels do app.db compartilhado. A comparação/hash em si (hash_password,
+# check_password) mora em clippy_shared.py -- ver import no topo do
+# arquivo. Aqui ficam só as funções que tocam no banco deste processo.
 
 def _parece_hash_bcrypt(valor):
+    # Mantido localmente (idêntico ao de clippy_shared) só porque
+    # create_channel_record precisa dele pra decidir se já recebe um
+    # hash pronto ou uma senha pura.
     if not valor or not isinstance(valor, str):
         return False
     return valor.startswith('$2a$') or valor.startswith('$2b$') or valor.startswith('$2y$')
-
-
-def _senha_bytes_bcrypt(senha):
-    """bcrypt só aceita até 72 bytes e a lib (bcrypt>=4) dá ValueError pra
-    senha maior em vez de truncar sozinha -- então truncamos aqui, SEMPRE
-    do mesmo jeito (hash e checagem), senão uma senha "longa" (inclusive
-    uma senha normal cheia de acento -- ç/ã/õ/é ocupam mais de 1 byte em
-    UTF-8 cada) nunca mais bate com o hash dela mesma. Corta em bytes, não
-    em caracteres -- não precisa decodificar de volta, o bcrypt trabalha
-    direto com bytes."""
-    return senha.encode('utf-8')[:72]
-
-
-def hash_password(senha_pura):
-    return bcrypt.hashpw(_senha_bytes_bcrypt(senha_pura), bcrypt.gensalt()).decode('utf-8')
-
-
-def check_password(senha_digitada, senha_salva):
-    """Retorna (confere: bool, precisa_rehash: bool). Nunca estoura exceção
-    mesmo se senha_digitada vier None/vazia (ex.: campo não enviado no
-    formulário) -- nesse caso só dá "não confere", igual uma senha errada."""
-    if not senha_salva or not senha_digitada:
-        return False, False
-    if _parece_hash_bcrypt(senha_salva):
-        try:
-            ok = bcrypt.checkpw(_senha_bytes_bcrypt(senha_digitada), senha_salva.encode('utf-8'))
-        except (ValueError, TypeError, AttributeError) as e:
-            if os.environ.get('CLIPPY_DEBUG_SENHA') == '1':
-                print(f"[DEBUG SENHA] bcrypt.checkpw lançou {type(e).__name__}: {e}")
-            ok = False
-        return ok, False
-    return senha_digitada == senha_salva, (senha_digitada == senha_salva)
 
 
 def create_channel_record(username, display_name, bio, password, foto_path=None):
@@ -283,43 +240,19 @@ def _rehash_senha_canal(username, senha_pura):
 
 
 def verify_channel_password(senha_digitada, senha_salva, username=None):
-    ok, precisa_rehash = check_password(senha_digitada, senha_salva)
-    if ok and precisa_rehash and username:
-        _rehash_senha_canal(username, senha_digitada)
-    if os.environ.get('CLIPPY_DEBUG_SENHA') == '1':
-        # DEBUG TEMPORÁRIO -- nunca imprime a senha nem o hash inteiro,
-        # só o suficiente pra descobrir onde a comparação está falhando.
-        # Remover depois de resolvido (ou não definir a variável de
-        # ambiente CLIPPY_DEBUG_SENHA).
-        print(
-            f"[DEBUG SENHA CANAL] username={username!r} "
-            f"senha_digitada_len={len(senha_digitada) if senha_digitada else 0} "
-            f"senha_salva_vazia={not bool(senha_salva)} "
-            f"parece_hash_bcrypt={_parece_hash_bcrypt(senha_salva)} "
-            f"senha_salva_prefixo={senha_salva[:7] if senha_salva else None!r} "
-            f"senha_salva_len={len(senha_salva) if senha_salva else 0} "
-            f"resultado_ok={ok} precisa_rehash={precisa_rehash}"
-        )
-    return ok
+    """Confere a senha do canal. A comparação em si mora em
+    clippy_shared.py; aqui só repassa a função que sabe gravar o rehash
+    neste banco."""
+    return _verify_channel_password_shared(
+        senha_digitada, senha_salva, username=username, rehash_fn=_rehash_senha_canal,
+    )
 
 # Garante que colunas novas existam no banco (banco é compartilhado com o
 # app.py principal; isso é seguro de rodar toda vez, se a coluna já existe
-# ele so ignora o erro)
+# ele so ignora o erro). Implementação real mora em clippy_shared.py
+# (compartilhada com o app.py); aqui só repassa o get_db() deste processo.
 def garantir_colunas_novas():
-    conn = get_db()
-    c = conn.cursor()
-    for tabela, coluna, tipo in [
-        ("channels", "banner_path", "TEXT"),
-        ("videos", "cards", "TEXT DEFAULT '[]'"),
-        ("videos", "is_360", "INTEGER DEFAULT 0"),
-        ("videos", "categoria", "TEXT DEFAULT ''"),
-    ]:
-        try:
-            c.execute(f"ALTER TABLE {tabela} ADD COLUMN {coluna} {tipo}")
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass
-    conn.close()
+    _clippy_shared_garantir_colunas_novas(get_db)
 
 garantir_colunas_novas()
 

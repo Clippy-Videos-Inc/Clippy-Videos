@@ -26,7 +26,6 @@ import hmac
 import hashlib
 import base64
 import time
-import bcrypt
 
 GO_NOTIFICATIONS_INTERNAL_URL = os.environ.get(
     'GO_NOTIFICATIONS_INTERNAL_URL', GO_NOTIFICATIONS_INTERNAL_URL
@@ -66,39 +65,26 @@ else:
     UPLOAD_FOLDER = 'static/uploads'
     CHAT_FILES_FOLDER = 'static/chat_uploads'
 
-# ---------- Sistema de categorias de vídeo ----------
-# Lista fixa (mais simples de manter em dois processos -- app.py e
-# studio.py -- do que uma tabela nova só pra isso). Pra adicionar uma
-# categoria, basta incluir aqui e no CATEGORIAS de studio.py.
-CATEGORIAS = [
-    'Jogos', 'Música', 'Educação', 'Entretenimento', 'Esportes',
-    'Notícias', 'Tecnologia', 'Vlogs', 'Humor', 'Ciência', 'Outros',
-]
+# ---------- Lógica compartilhada com o studio.py ----------
+# CATEGORIAS, chaves/segredos em arquivo e tudo relacionado a senha
+# (hash, checagem) moraram duplicados em app.py e studio.py por muito
+# tempo -- e foi aí que vieram a maioria dos bugs recentes (a secret_key
+# do Flask ficou desatualizada só de um lado, por exemplo). Agora moram
+# em clippy_shared.py, importados aqui e no studio.py -- uma única
+# fonte de verdade pros dois processos.
+from clippy_shared import (
+    CATEGORIAS,
+    get_flask_secret_key,
+    get_go_shared_secret,
+    hash_password,
+    check_password,
+    verify_channel_password as _verify_channel_password_shared,
+    garantir_colunas_novas as _clippy_shared_garantir_colunas_novas,
+)
 
 COMMENTS_FOLDER = 'coments'  # Pasta de comentários (igual nos dois sistemas)
 SUBTITLES_FOLDER = os.path.join(UPLOAD_FOLDER, 'subtitles')
-BANNERS_FOLDER = os.path.join(UPLOAD_FOLDER, 'banners')
 os.makedirs(SUBTITLES_FOLDER, exist_ok=True)
-os.makedirs(BANNERS_FOLDER, exist_ok=True)
-
-# ---------- Chave secreta do Flask (fora do código-fonte) ----------
-# Antes a chave ficava fixa aqui no código (literal, versionada no git).
-# Agora segue o mesmo padrão já usado pro segredo compartilhado com o Go
-# (GO_SHARED_SECRET_PATH / get_go_shared_secret, logo abaixo): um arquivo
-# local gerado automaticamente na primeira execução, nunca commitado.
-FLASK_SECRET_KEY_PATH = os.environ.get(
-    'CLIPPY_FLASK_SECRET_PATH',
-    os.path.join(os.path.dirname(__file__), 'flask_secret_key.txt'),
-)
-
-
-def get_flask_secret_key():
-    if not os.path.exists(FLASK_SECRET_KEY_PATH):
-        with open(FLASK_SECRET_KEY_PATH, 'w', encoding='utf-8') as f:
-            f.write(secrets.token_hex(32))
-    with open(FLASK_SECRET_KEY_PATH, 'r', encoding='utf-8') as f:
-        return f.read().strip()
-
 
 # App
 app = Flask(__name__)
@@ -457,21 +443,10 @@ def gerar_token():
 def garantir_colunas_novas():
     """Adiciona colunas novas em bancos que já existiam antes delas serem
     criadas (banco compartilhado com o studio.py). Seguro rodar sempre —
-    se a coluna já existe, só ignora o erro."""
-    conn = get_db()
-    c = conn.cursor()
-    for tabela, coluna, tipo in [
-        ("channels", "banner_path", "TEXT"),
-        ("videos", "cards", "TEXT DEFAULT '[]'"),
-        ("videos", "is_360", "INTEGER DEFAULT 0"),
-        ("videos", "categoria", "TEXT DEFAULT ''"),
-    ]:
-        try:
-            c.execute(f"ALTER TABLE {tabela} ADD COLUMN {coluna} {tipo}")
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass
-    conn.close()
+    se a coluna já existe, só ignora o erro. Implementação real mora em
+    clippy_shared.py (compartilhada com o studio.py); aqui só repassa o
+    get_db() deste processo."""
+    _clippy_shared_garantir_colunas_novas(get_db)
 
 # ---------- Token compartilhado com os serviços em Go ----------
 # Os serviços de chat ao vivo e notificações (em Go) precisam saber quem
@@ -479,15 +454,7 @@ def garantir_colunas_novas():
 # Flask. Em vez disso, o Flask assina um token curto (usuário + validade
 # + HMAC-SHA256) com um segredo compartilhado, e o Go só valida a
 # assinatura -- o mesmo esquema que cluster.py já usa entre servidores.
-GO_SHARED_SECRET_PATH = os.path.join(os.path.dirname(__file__), 'go_shared_secret.txt')
-
-def get_go_shared_secret():
-    if not os.path.exists(GO_SHARED_SECRET_PATH):
-        with open(GO_SHARED_SECRET_PATH, 'w', encoding='utf-8') as f:
-            f.write(secrets.token_hex(32))
-    with open(GO_SHARED_SECRET_PATH, 'r', encoding='utf-8') as f:
-        return f.read().strip()
-
+# (get_go_shared_secret vem de clippy_shared -- ver import no topo do arquivo.)
 GO_SHARED_SECRET = get_go_shared_secret()
 
 def gerar_go_token(username, ttl=3600):
@@ -644,54 +611,20 @@ def get_channel_info(username):
     return dict(r) if r else None
 
 # ---------- Senhas: hashing com bcrypt (igual ao auth_server.py) ----------
-# Antes, tanto a senha de usuário (users.password) quanto a de canal
-# (channels.password) ficavam gravadas em texto puro e eram comparadas
-# com "==". Agora usam bcrypt, igual o auth_server.py já fazia. Pra não
-# travar contas/canais já existentes (que ainda têm a senha antiga em
-# texto puro no banco), check_password aceita os dois formatos: se bater
-# um hash bcrypt, ótimo; se não for um hash bcrypt, cai pro comparativo
-# antigo como fallback -- e quem chama o check (login, verify_channel_password)
-# aproveita pra re-salvar a senha já hasheada (self-heal automático, sem
-# precisar rodar nenhuma migração em lote à parte).
+# A lógica de hash/checagem (hash_password, check_password) mora em
+# clippy_shared.py, compartilhada com o studio.py -- ver import no topo
+# do arquivo. Aqui ficam só as funções que tocam no banco (get_db é
+# deste processo) e os "pontos de encaixe" (_rehash_*) que o módulo
+# compartilhado chama de volta depois de confirmar que a senha bateu.
 
 def _parece_hash_bcrypt(valor):
+    # Mantido localmente (idêntico ao de clippy_shared) só porque
+    # create_channel_record/save_user precisam dele pra decidir se já
+    # recebem um hash pronto ou uma senha pura -- não vale a pena outro
+    # parâmetro de injeção só pra isso.
     if not valor or not isinstance(valor, str):
         return False
     return valor.startswith('$2a$') or valor.startswith('$2b$') or valor.startswith('$2y$')
-
-
-def _senha_bytes_bcrypt(senha):
-    """bcrypt só aceita até 72 bytes e a lib (bcrypt>=4) dá ValueError pra
-    senha maior em vez de truncar sozinha -- então truncamos aqui, SEMPRE
-    do mesmo jeito (hash e checagem), senão uma senha "longa" (inclusive
-    uma senha normal cheia de acento -- ç/ã/õ/é ocupam mais de 1 byte em
-    UTF-8 cada) nunca mais bate com o hash dela mesma. Corta em bytes, não
-    em caracteres -- não precisa decodificar de volta, o bcrypt trabalha
-    direto com bytes."""
-    return senha.encode('utf-8')[:72]
-
-
-def hash_password(senha_pura):
-    return bcrypt.hashpw(_senha_bytes_bcrypt(senha_pura), bcrypt.gensalt()).decode('utf-8')
-
-
-def check_password(senha_digitada, senha_salva):
-    """Retorna (confere: bool, precisa_rehash: bool). Nunca estoura exceção
-    mesmo se senha_digitada vier None/vazia (ex.: campo não enviado no
-    formulário) -- nesse caso só dá "não confere", igual uma senha errada."""
-    if not senha_salva or not senha_digitada:
-        return False, False
-    if _parece_hash_bcrypt(senha_salva):
-        try:
-            ok = bcrypt.checkpw(_senha_bytes_bcrypt(senha_digitada), senha_salva.encode('utf-8'))
-        except (ValueError, TypeError, AttributeError) as e:
-            if os.environ.get('CLIPPY_DEBUG_SENHA') == '1':
-                print(f"[DEBUG SENHA] bcrypt.checkpw lançou {type(e).__name__}: {e}")
-            ok = False
-        return ok, False
-    # Legado: senha antiga em texto puro. Compara direto; se bater, quem
-    # chamou deve re-salvar já hasheada (precisa_rehash=True).
-    return senha_digitada == senha_salva, (senha_digitada == senha_salva)
 
 
 def create_channel_record(username, display_name, bio, password, foto_path=None):
@@ -745,23 +678,12 @@ def _rehash_senha_canal(username, senha_pura):
 def verify_channel_password(senha_digitada, senha_salva, username=None):
     """Confere a senha do canal (bcrypt, com fallback/self-heal pra texto
     puro legado). Se 'username' for passado e a senha salva ainda estiver
-    em texto puro, re-hasheia automaticamente após confirmar que bateu."""
-    ok, precisa_rehash = check_password(senha_digitada, senha_salva)
-    if ok and precisa_rehash and username:
-        _rehash_senha_canal(username, senha_digitada)
-    if os.environ.get('CLIPPY_DEBUG_SENHA') == '1':
-        # DEBUG TEMPORÁRIO -- nunca imprime a senha nem o hash inteiro, só
-        # o suficiente pra descobrir onde a comparação está falhando.
-        print(
-            f"[DEBUG SENHA CANAL] username={username!r} "
-            f"senha_digitada_len={len(senha_digitada) if senha_digitada else 0} "
-            f"senha_salva_vazia={not bool(senha_salva)} "
-            f"parece_hash_bcrypt={_parece_hash_bcrypt(senha_salva)} "
-            f"senha_salva_prefixo={senha_salva[:7] if senha_salva else None!r} "
-            f"senha_salva_len={len(senha_salva) if senha_salva else 0} "
-            f"resultado_ok={ok} precisa_rehash={precisa_rehash}"
-        )
-    return ok
+    em texto puro, re-hasheia automaticamente após confirmar que bateu.
+    A comparação em si mora em clippy_shared.py; aqui só repassa a
+    função que sabe gravar o rehash neste banco."""
+    return _verify_channel_password_shared(
+        senha_digitada, senha_salva, username=username, rehash_fn=_rehash_senha_canal,
+    )
 
 
 # ---------- Rate limiting de login (força bruta) ----------
